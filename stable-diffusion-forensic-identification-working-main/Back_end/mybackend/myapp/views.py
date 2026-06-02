@@ -1,355 +1,210 @@
-# myapp/views.py
-from django.http import HttpResponse, FileResponse
+from django.http import HttpResponse, FileResponse, JsonResponse
+from django.contrib.auth import authenticate, login, logout
+from django.views.decorators.csrf import csrf_exempt
 import requests
-import base64
 import os
-from django.utils import timezone
-from openai import OpenAI
 import json
-from django.http import JsonResponse
 import shutil
-import re
+import time
+from openai import OpenAI
+from .models import Criminal
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-last_request_time = None
+# ✅ CORRECT way to use environment variables
+client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+REPLICATE_TOKEN = os.environ.get("REPLICATE_API_TOKEN")
 
-seeds = [0,0,0]
-Choices = []
-
+Choices      = []
 refinePrompt = ""
-negativePrompt = []
-quality = "speed"
-imageNumber = -1
+quality      = "speed"
+imageNumber  = -1
 
-# Point to the local server
-client = OpenAI(base_url="http://192.168.137.2:1234/v1", api_key="lm-studio")
+def abs_path(filename):
+    return os.path.join(BASE_DIR, filename)
 
-# Define the URL and the payload to send.
-url = "http://127.0.0.1:7860"
+def generate_image(prompt):
+    headers = {
+        "Authorization": f"Token {REPLICATE_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "version": "ac732df83cea7fff18b8472768c88ad041fa750ff7682a21affe81863cbe77e4",
+        "input": {"prompt": prompt},
+    }
+    response = requests.post(
+        "https://api.replicate.com/v1/predictions",
+        headers=headers,
+        json=payload,
+    )
+    prediction = response.json()
+    prediction_url = prediction.get("urls", {}).get("get")
+    if not prediction_url:
+        return None
+    for _ in range(60):
+        result = requests.get(prediction_url, headers=headers).json()
+        if result["status"] == "succeeded":
+            return requests.get(result["output"][0]).content
+        elif result["status"] == "failed":
+            return None
+        time.sleep(2)
+    return None
 
-# Load the image to be used as the input for the controlnet
-img_path = os.path.join(os.path.dirname(__file__), 'control.jpg')
-with open(img_path, 'rb') as f:
-    img = base64.b64encode(f.read()).decode('utf-8')
+@csrf_exempt
+def admin_login(request):
+    if request.method == "POST":
+        data     = json.loads(request.body)
+        username = data.get("username")
+        password = data.get("password")
+        user     = authenticate(request, username=username, password=password)
+        if user and user.is_staff:
+            login(request, user)
+            return JsonResponse({"success": True})
+        return JsonResponse({"success": False, "message": "Invalid credentials"}, status=401)
+    return JsonResponse({"error": "POST only"}, status=405)
 
-# payload = {
-#     "prompt": "An Asian woman in her 40s with light, smooth skin with oval face shape. Her hair is black and short, going down to her chin in a bob cut with dark eyebrows. Her hair swipes to the side across her short forehead. She has slanted eyes that are dark brown in color. Her nose is wide and round. She has thin lips and her ears are flat against her head. Her cheeks are filled out and her chin comes to rounded point. Suspect wears rectangular, black-framed glasses that have rounded corners.",
-#     "steps": 10,
-#     "batch_size": 3,  # Change batch size to 3
-#     "n_iter": 1,
-#     "alwayson_scripts": {
-#         "controlnet": "openpose"
-#     },
-#     "controlnet_input_image": [img],
-#     "controlnet_module": 'openpose',
-#     "controlnet_model": 'control_sd15_openpose [fef5e48e]',
-# }
+@csrf_exempt
+def admin_logout(request):
+    logout(request)
+    return JsonResponse({"success": True})
 
+def check_auth(request):
+    return JsonResponse({
+        "authenticated": request.user.is_authenticated and request.user.is_staff
+    })
+
+@csrf_exempt
+def add_criminal(request):
+    if request.method == "POST":
+        try:
+            full_name    = request.POST.get("full_name", "")
+            age          = request.POST.get("age", None)
+            gender       = request.POST.get("gender", "Unknown")
+            case_details = request.POST.get("case_details", "")
+            photo        = request.FILES.get("photo", None)
+            criminal = Criminal(
+                full_name=full_name,
+                age=int(age) if age else None,
+                gender=gender,
+                case_details=case_details,
+            )
+            if photo:
+                criminal.photo = photo
+            criminal.save()
+            return JsonResponse({"success": True, "id": criminal.id, "name": criminal.full_name})
+        except Exception as e:
+            return JsonResponse({"error": str(e)}, status=400)
+    return JsonResponse({"error": "POST only"}, status=405)
+
+def list_criminals(request):
+    criminals = Criminal.objects.all().order_by("-added_on")
+    data = []
+    for c in criminals:
+        data.append({
+            "id":           c.id,
+            "full_name":    c.full_name,
+            "age":          c.age,
+            "gender":       c.gender,
+            "case_details": c.case_details,
+            "photo":        request.build_absolute_uri(c.photo.url) if c.photo else None,
+            "added_on":     c.added_on.strftime("%d-%m-%Y"),
+        })
+    return JsonResponse({"criminals": data})
+
+@csrf_exempt
+def delete_criminal(request, criminal_id):
+    if request.method == "DELETE":
+        try:
+            c = Criminal.objects.get(id=criminal_id)
+            c.delete()
+            return JsonResponse({"success": True})
+        except Criminal.DoesNotExist:
+            return JsonResponse({"error": "Not found"}, status=404)
+    return JsonResponse({"error": "DELETE only"}, status=405)
+
+@csrf_exempt
 def receive_get_request(request):
-    global last_request_time
-    global seeds
-    global Choices
-    global refinePrompt
-    global imageNumber
-    global negativePrompt
-
-    file_paths = ['output_0.png', 'output_1.png', 'output_2.png']
-
-    with open('loading.gif', 'rb') as loading_file:
-        loading_content = loading_file.read()
-        for file_path in file_paths:    
-            with open(file_path, 'wb') as image_file:
-                image_file.write(loading_content)
-
-    with open("control.jpg", 'rb') as f:
-        control_image = base64.b64encode(f.read()).decode()
-
-    current_time = timezone.now()
-
-    # If last_request_time is not set or the time difference is more than 10 seconds
-    if last_request_time is None or (current_time - last_request_time).total_seconds() > 20:
-        last_request_time = current_time
-        refine = False
-
-        if request.method == 'GET':
-            receivedPrompt = request.GET.get('prompt', "")
-            if len(receivedPrompt) > 4 and receivedPrompt != "undefined":
-                refinePrompt = receivedPrompt
-                imageNumber = -1
-                negativePrompt = []
-            else:
-                refinePrompt = refinePrompt
-                refine = True
-
-            prompt = refinePrompt
-            print("Received prompt:", prompt)
-
-            if not refine:
-
-                system_message = """You are a prompt generator for a stable diffusion model. You have to extract important facial features from a given description give a comma-separated string.
-                # Example - Suspect is a 30 years old Caucasian with neck-length short blond hair. She has a round face with a big forehead and a round chin. Her eyes are very thin and small, and her mouth is small as well. She has filled cheeks and a thin nose.
-                # Output - 30 years old Caucasian woman, neck length short blond hair, round face, very thin small eyes, round chin, small mouth, big forehead, filled cheeks, thin nose
-
-                # Example - Suspect is a 40-year-old East Asian man. He has straight, shoulder-length black hair neatly combed. His face is oval-shaped with high cheekbones and a defined jawline. He possesses almond-shaped brown eyes . His nose is straight and of average size.
-                # Output - 40 years old East Asian man, shoulder length black hair, neatly combed hair, oval face, almond-shaped brown eyes, high cheekbones, defined jawline, medium-sized mouth, full lips, straight nose
-                """
-                completion = client.chat.completions.create(
-                
-                messages=[
-                    {"role": "system", "content": system_message},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.7,
-                model="TheBloke/MISTRAL-7B-INSTRUCT-GGUF/mistral.gguf",
-                stream=False
-                )
-
-            if not refine:
-                ChoicePhrase = completion.choices[0].message.content.split('Output: ')[-1]
-                Choices = ChoicePhrase.split(',')
-                Choices = Choices + ["photo", "portrait", "face", "looking at viewer", "plain background"]
-                print("Choices: ")
-                print(Choices)
-            else:
-                Choices = Choices + ["photo", "portrait", "face", "looking at viewer", "plain background"]
-
-            if not refine:
-                payload = {
-                    "prompt": completion.choices[0].message.content + "photo, portrait, face, (looking at viewer:1.5), plain background" if not refine else refinePrompt,
-                    "negative_prompt": ",".join(negativePrompt) + ", (side view:1.2) worst quality, low quality, low res, blurry, text, watermark, logo, banner, extra digits, cropped, jpeg artifacts,  error, sketch ,duplicate, monochrome, geometry",
-                    "steps": 100 if quality == "quality" else 20,
-                    "seed" : -1, #3195273956,
-                    "subseed": -1,
-                    "batch_size": 1 if refine else 3,  # Change batch size to 1 if refine is True, else 3
-                    "n_iter": 1,
-                    # "alwayson_scripts": {
-                    #     "controlnet": {
-                    #         "args": [
-                    #             {
-                    #                 "input_image": control_image,
-                    #                 "model": "control_v11p_sd15_openpose [cab727d4]",
-                    #                 "module": "openpose",
-                    #                 "resize_mode":1,
-                    #                 "control_mode":0,
-                    #                 "weight":1,
-                    #             },
-                    #         ]
-                    #     }
-                    # },
-                }
-            else:
-                with open("output_backup_"+str(imageNumber-1)+".png", "rb") as file:
-                    input =  base64.b64encode(file.read()).decode()
-
-                shutil.copyfile("output_backup_"+str(imageNumber-1)+".png", "ref.png")
-
-                payload = {
-                    "prompt": refinePrompt,
-                    "negative_prompt": ",".join(negativePrompt) + ", (side view:1.2) worst quality, low quality, low res, blurry, text, watermark, logo, banner, extra digits, cropped, jpeg artifacts,  error, sketch ,duplicate, monochrome, geometry",
-                    "steps": 100 if quality == "quality" else 20,
-                    "seed" : -1 if imageNumber == -1 else seeds[imageNumber-1],
-                    "batch_size": 1,  # Change batch size to 1 if refine is True, else 3
-                    "n_iter": 1,
-                    "init_images": [
-                        input
-                    ],
-                }
-
-            print(payload)
-
-            print("Received")
-            # Send the payload to the specified URL through the API.
-            if not refine:
-                response = requests.post(url=f'{url}/sdapi/v1/txt2img', json=payload)
-            else:
-                response = requests.post(url=f'{url}/sdapi/v1/img2img', json=payload)
-            r = response.json()
-
-            # Parse the JSON string
-            data = json.loads(r['info'])
-
-            # Extract the three seeds
-            seeds = data['all_seeds']
-            print("Seeds: ")
-            print(seeds)
-
-            # Ensure the response contains the expected data
-            if 'images' in r and len(r['images']) == (1 if refine else 3):
-                images_data = r['images']
-                print("Images generated successfully!")
-
-                image_paths = []
-                for i, image_data in enumerate(images_data):
-                    # Save the data to a text file
-                    with open(f"output_{i}.txt", 'w') as f:
-                        f.write(image_data)
-                    
-                    # Decode and save the image
-                    image_path = f"output_{i}.png"
-                    with open(image_path, 'wb') as f:
-                        f.write(base64.b64decode(image_data))
-                    
-                    shutil.copyfile(image_path, "output_backup_"+str(i)+".png")
-
-                    image_paths.append(image_path)
-
-                return HttpResponse("Images generated successfully", status=200)
-            else:
-                return HttpResponse("Image generation failed", status=500)
-        else:
-            return HttpResponse(status=405)  # Method Not Allowed
-    else:
-        return HttpResponse("API requests are too frequent", status=400)
+    global Choices, refinePrompt
+    if request.method != "GET":
+        return HttpResponse(status=405)
+    receivedPrompt = request.GET.get("prompt", "")
+    if len(receivedPrompt) > 4 and receivedPrompt != "undefined":
+        refinePrompt = receivedPrompt
+    system_message = """You are a prompt generator for stable diffusion.
+Extract facial features from the description and return a comma-separated list only.
+Example: 30 year old woman, oval face, brown eyes, short black hair, portrait, photorealistic"""
+    completion = client.chat.completions.create(
+        model="gpt-3.5-turbo",
+        messages=[
+            {"role": "system", "content": system_message},
+            {"role": "user",   "content": refinePrompt},
+        ],
+        temperature=0.7,
+    )
+    sd_prompt = completion.choices[0].message.content
+    sd_prompt += ", photo, portrait, face, plain background, high quality, photorealistic"
+    Choices = [c.strip() for c in sd_prompt.split(",") if c.strip()]
+    for i in range(3):
+        image_bytes = generate_image(sd_prompt)
+        if image_bytes:
+            out_path    = abs_path(f"output_{i}.png")
+            backup_path = abs_path(f"output_backup_{i}.png")
+            with open(out_path, "wb") as f:
+                f.write(image_bytes)
+            shutil.copyfile(out_path, backup_path)
+    return HttpResponse("Images generated successfully", status=200)
 
 def receive_first_get_request(request):
-    if request.method == 'GET':
-        print("Received")
+    return FileResponse(open(abs_path("output_0.png"), "rb"), content_type="image/png")
 
-        return FileResponse(open("output_0.png", 'rb'), content_type='image/png')
-    else:
-        return HttpResponse(status=405)  # Method Not Allowed
-    
 def receive_second_get_request(request):
-    if request.method == 'GET':
-        print("Received")
+    return FileResponse(open(abs_path("output_1.png"), "rb"), content_type="image/png")
 
-        return FileResponse(open("output_1.png", 'rb'), content_type='image/png')
-    else:
-        return HttpResponse(status=405)  # Method Not Allowed
-    
 def receive_third_get_request(request):
-    if request.method == 'GET':
-        print("Received")
+    return FileResponse(open(abs_path("output_2.png"), "rb"), content_type="image/png")
 
-        return FileResponse(open("output_2.png", 'rb'), content_type='image/png')
-    else:
-        return HttpResponse(status=405)  # Method Not Allowed
-    
 def receive_ref_get_request(request):
-    if request.method == 'GET':
-        print("Received")
+    return FileResponse(open(abs_path("ref.png"), "rb"), content_type="image/png")
 
-        return FileResponse(open("ref.png", 'rb'), content_type='image/png')
-    else:
-        return HttpResponse(status=405)  # Method Not Allowed
-    
 def receive_choices_get_request(request):
-    if request.method == 'GET':
-        global Choices
-        print("Received")
+    return JsonResponse({"choices": Choices[:10]})
 
-        # Send the choices list as JSON
-        return JsonResponse({'choices': Choices[:-5]})
-    else:
-        return HttpResponse(status=405)  # Method Not Allowed
-    
+@csrf_exempt
 def receive_sliders_input_post_request(request):
-    global refinePrompt
-    global Choices
-    global negativePrompt
-
-    if request.method == 'POST':
+    global refinePrompt, Choices
+    if request.method == "POST":
         try:
-            data = json.loads(request.body)
-            choices = data.get('choices', [])
-            print("Received choices:", choices)
-
-            # Initialize an empty dictionary to store the choices and slider values
-            choices_dict = {}
-
-            # Iterate through the list of choices and slider values
-            for choice_data in choices:
-                choice = choice_data.get('choice')
-                slider_value = choice_data.get('sliderValue') / 100 + 0.7
-                # Add the choice and slider value to the dictionary
-                choices_dict[choice] = slider_value
-
-            # Generate the sentence with each choice and its weight in the desired format
-            sentence_parts = []
-            for choice, slider_value in choices_dict.items():
-                slider_value_one_dec = round(slider_value, 1)
-                if slider_value_one_dec == 1.2:
-                    sentence_parts.append(f"{choice},")
-                else:
-                    sentence_parts.append(f"({choice}:{slider_value_one_dec}),")
-
-            sentence = "".join(sentence_parts)
-
-            refinePrompt = sentence
-
-            print(Choices)
-            print(list(choices_dict.keys()))
-
-            negativePrompt += [choice for choice in Choices if choice not in (list(choices_dict.keys()) + ['photo', 'portrait', 'face', 'looking at viewer', 'plain background'])]
-
-            Choices = list(choices_dict.keys())
-
-            # Perform actions with the choices
-            print("Choices dictionary:")
-            print(Choices)
-            print("Generated sentence:")
-            print(sentence)
-
-            return JsonResponse({'choices_dict': choices_dict, 'sentence': sentence, 'message': 'Received choices successfully'}, status=200)
+            data         = json.loads(request.body)
+            choices      = data.get("choices", [])
+            refinePrompt = ",".join([c.get("choice", "") for c in choices])
+            Choices      = [c.get("choice") for c in choices]
+            return JsonResponse({"message": "Received successfully"}, status=200)
         except Exception as e:
-            return JsonResponse({'error': str(e)}, status=400)
-    else:
-        return JsonResponse({'error': 'Only POST requests are allowed'}, status=405)
-    
+            return JsonResponse({"error": str(e)}, status=400)
+    return JsonResponse({"error": "POST only"}, status=405)
+
+@csrf_exempt
 def receive_image_num_get_request(request):
     global imageNumber
-    
-    if request.method == 'GET':
-        try:
-            imageNumber= int(request.GET.get('imagenum', 0))
-            print("Received image number:", imageNumber)
-            return HttpResponse("Received image number successfully", status=200)
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=400)
-    else:
-        return JsonResponse({'error': 'Only GET requests are allowed'}, status=405)
-    
+    if request.method == "GET":
+        imageNumber = int(request.GET.get("imagenum", 0))
+        return HttpResponse("OK", status=200)
+    return JsonResponse({"error": "GET only"}, status=405)
+
+@csrf_exempt
 def receive_quality_get_request(request):
     global quality
-    if request.method == 'GET':
-        try:
-            quality = request.GET.get('quality', 'best')
-            print("Received quality:", quality)
-            return HttpResponse("Quality set to " + quality, status=200)
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=400)
-    else:
-        return JsonResponse({'error': 'Only GET requests are allowed'}, status=405)
-
-def read_keywords(file_path):
-    with open(file_path, 'r') as file:
-        keywords = [line.strip() for line in file]
-    return keywords
-
-def classify_input(input_text, unsafe_keywords):
-    # Check for unsafe keywords
-    for keyword in unsafe_keywords:
-        if re.search(r'\b' + re.escape(keyword) + r'\b', input_text, re.IGNORECASE):
-            return "Unsafe"
-    return "Safe"
+    if request.method == "GET":
+        quality = request.GET.get("quality", "speed")
+        return HttpResponse("OK", status=200)
+    return JsonResponse({"error": "GET only"}, status=405)
 
 def promptSafeCheck(request):
-    # Read keywords from text file
-    keyword_file = 'filter.txt'
-    unsafe_keywords = read_keywords(keyword_file)
-
-    # print("Unsafe keywords:", unsafe_keywords)
-
-    if request.method == 'GET':
-        prompt = request.GET.get('prompt', '')
-        print("Received prompt:", prompt)
-
-        # Check if the input prompt is safe
-        classification = classify_input(prompt, unsafe_keywords)
-
-        print("Classification:", classification)
-        if classification == "Safe":
-            return JsonResponse({'message': 'safe'}, status=200)
-        else:
-            return JsonResponse({'message': 'unsafe'}, status=200)
-
+    if request.method == "GET":
+        prompt       = request.GET.get("prompt", "")
+        unsafe_words = ["kill", "murder", "nude", "naked", "violence", "blood"]
+        for word in unsafe_words:
+            if word.lower() in prompt.lower():
+                return JsonResponse({"message": "unsafe"}, status=200)
+        return JsonResponse({"message": "safe"}, status=200)
+    return JsonResponse({"error": "GET only"}, status=405)
